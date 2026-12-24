@@ -1,0 +1,1108 @@
+diff --git a/ggml/include/ggml-rpc.h b/ggml/include/ggml-rpc.h
+index 998cdfe..04fe40b 100644
+--- a/ggml/include/ggml-rpc.h
++++ b/ggml/include/ggml-rpc.h
+@@ -8,10 +8,10 @@ extern "C" {
+ 
+ #define RPC_PROTO_MAJOR_VERSION    11
+ #define RPC_PROTO_MINOR_VERSION    0
+-#define RPC_PROTO_PATCH_VERSION    0
++#define RPC_PROTO_PATCH_VERSION    1
+ 
+ #ifdef  __cplusplus
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
++static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+ #endif
+ 
+ #define GGML_RPC_MAX_SERVERS       16
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index a223d69..c445a14 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -354,6 +354,7 @@ extern "C" {
+ 
+         GGML_OP_MUL_MAT,
+         GGML_OP_MUL_MAT_ID,
++        GGML_OP_MUL_MAT_ID_TB,
+         GGML_OP_OUT_PROD,
+ 
+         GGML_OP_SCALE,
+@@ -2347,6 +2348,33 @@ extern "C" {
+             struct ggml_tensor  * d,
+             bool                  masked);
+ 
++    // indirect matrix multiplication with trellis-coded matrices (tail-biting, 4 weights per step, 1 to 2 bits per weight)
++    // A tile holds 576 consecutive weights of a row, a circular bit string of 144 steps of `rate` bits (4 to 8). It is stored
++    // most significant bit first in 32-bit words; an odd rate has the last 16 bits of the tile repeated in front.
++    // The words of 32 rows are interleaved: word k of tile t of row r is at ((r/32*n_tiles + t)*words_per_tile + k)*32 + r%32.
++    // The 16 bits ending at a step are its state. With m = hash16_xm2(state): the 4 weights are the int8 values of
++    // codebook[m & 1023], rotated left by m >> 14, and negated where bits 10 to 13 of m are set.
++    // The matrices are stored rotated: a stored row is multiplied with (Q x H) (sign * b), where Q is a small dense matrix and
++    // H the normalized Hadamard matrix of order n_cols/n_q, a power of 2.
++    // data:     I32 [n_words]
++    // index:    I32 [2, n_as]       first word and rate of each matrix
++    // scale:    F32 [n_rows, n_as]
++    // codebook: I32 [1024]          4 int8 values each, -127 to 127
++    // rot_sign: F32 [n_cols]
++    // rot_q:    F32 [n_q, n_q]
++    // b:        F32 [n_cols, n_used or 1, n_tokens], ids: I32 [n_used, n_tokens]
++    // result:   F32 [n_rows, n_used, n_tokens]
++    GGML_API struct ggml_tensor * ggml_mul_mat_id_tb(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * data,
++            struct ggml_tensor  * index,
++            struct ggml_tensor  * scale,
++            struct ggml_tensor  * codebook,
++            struct ggml_tensor  * rot_sign,
++            struct ggml_tensor  * rot_q,
++            struct ggml_tensor  * b,
++            struct ggml_tensor  * ids);
++
+     GGML_API struct ggml_tensor * ggml_ssm_conv(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * sx,
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 815488f..a56a25e 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -1168,6 +1168,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+             case GGML_OP_FLASH_ATTN_BACK: {
+                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+             } break;
++            case GGML_OP_MUL_MAT_ID_TB: {
++                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
++            } break;
+             case GGML_OP_SSM_CONV: {
+                 split_state = handle_ssm_conv(src_ss);
+             } break;
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 56943f0..094cb9f 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2028,6 +2028,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_mul_mat_id(params, tensor);
+             } break;
++        case GGML_OP_MUL_MAT_ID_TB:
++            {
++                ggml_compute_forward_mul_mat_id_tb(params, tensor);
++            } break;
+         case GGML_OP_OUT_PROD:
+             {
+                 ggml_compute_forward_out_prod(params, tensor);
+@@ -2583,6 +2587,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_TOP_K:
+         case GGML_OP_FLASH_ATTN_EXT:
+         case GGML_OP_FLASH_ATTN_BACK:
++        case GGML_OP_MUL_MAT_ID_TB:
+         case GGML_OP_SSM_CONV:
+         case GGML_OP_SSM_SCAN:
+         case GGML_OP_LIGHTNING_INDEXER:
+@@ -3087,6 +3092,10 @@ struct ggml_cplan ggml_graph_plan(
+                     {
+                         cur = ggml_type_size(GGML_TYPE_F32) * node->ne[0] * n_tasks;
+                     } break;
++                case GGML_OP_MUL_MAT_ID_TB:
++                    {
++                        cur = ggml_nbytes(node->src[1]); // the rotated vectors
++                    } break;
+                 case GGML_OP_CONV_TRANSPOSE_1D:
+                     {
+                         GGML_ASSERT(node->src[0]->ne[3] == 1);
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index c251c6b..627ccf7 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -432,7 +432,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+ 
+     // check extra buffer types
+     // note: only the first sources are checked for extra buffer types to reduce overhead, increase if necessary
+-    for (int i = 0; i < 4; i++) {
++    for (int i = 0; i < 8; i++) {
+         if (op->src[i] && op->src[i]->buffer &&
+             ggml_backend_cpu_is_extra_buffer_type(op->src[i]->buffer->buft)) {
+             auto * buf_extra = (ggml::cpu::extra_buffer_type *) op->src[i]->buffer->buft->context;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index d960e94..575ae6c 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -10076,6 +10076,142 @@ void ggml_compute_forward_flash_attn_back(
+     }
+ }
+ 
++// ggml_compute_forward_mul_mat_id_tb
++
++// decodes the 576 weights of a tile, without the row scale
++static void ggml_tb_decode_tile(const uint32_t * tile, int rate, const int8_t * codebook, float * out) {
++    const int      n_words = (144*rate + 31)/32;
++    const int      lead    = (rate & 1) ? 16 : 0;
++    // the first steps of an even rate wrap around to the end of the tile
++    uint64_t       window  = ((uint64_t) tile[32*(n_words - 1)] << 32) | tile[0];
++    int            k       = 0;
++
++    for (int t = 0; t < 144; ++t) {
++        const int end = lead + (t + 1)*rate;
++        if (end > 32*(k + 1)) {
++            window = (window << 32) | tile[32*(++k)];
++        }
++        uint32_t m = (uint32_t) (window >> (32*(k + 1) - end)) & 0xFFFF;
++        m ^= m >> 8;
++        m  = (m*0x88B5) & 0xFFFF;
++        m ^= m >> 7;
++        m  = (m*0xDB2D) & 0xFFFF;
++        m ^= m >> 9;
++
++        const int8_t * entry = codebook + 4*(m & 1023);
++        for (int i = 0; i < 4; ++i) {
++            const float v = entry[(i + (m >> 14)) & 3];
++            out[4*t + i] = (m >> (10 + i)) & 1 ? -v : v;
++        }
++    }
++}
++
++// y = (Q x H) (sign * x)
++static void ggml_tb_rotate(const float * x, const float * sign, const float * q, int n_q, int n_h, float * y) {
++    const int n = n_q*n_h;
++    for (int i = 0; i < n; ++i) {
++        y[i] = sign[i]*x[i];
++    }
++    for (int len = 1; len < n_h; len *= 2) {
++        for (int i = 0; i < n; i += 2*len) {
++            for (int j = i; j < i + len; ++j) {
++                const float a = y[j];
++                const float b = y[j + len];
++                y[j]       = a + b;
++                y[j + len] = a - b;
++            }
++        }
++    }
++    const float norm = 1.0f/sqrtf((float) n_h);
++    std::vector<float> col(n_q);
++    for (int j = 0; j < n_h; ++j) {
++        for (int i = 0; i < n_q; ++i) {
++            col[i] = norm*y[i*n_h + j];
++        }
++        for (int i = 0; i < n_q; ++i) {
++            float s = 0.0f;
++            for (int k = 0; k < n_q; ++k) {
++                s += q[i*n_q + k]*col[k];
++            }
++            y[i*n_h + j] = s;
++        }
++    }
++}
++
++void ggml_compute_forward_mul_mat_id_tb(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * data     = dst->src[0];
++    const ggml_tensor * b        = dst->src[1];
++    const ggml_tensor * ids      = dst->src[2];
++    const ggml_tensor * index    = dst->src[3];
++    const ggml_tensor * scale    = dst->src[4];
++    const ggml_tensor * codebook = dst->src[5];
++    const ggml_tensor * rot_sign = dst->src[6];
++    const ggml_tensor * rot_q    = dst->src[7];
++
++    const int64_t n_cols   = b->ne[0];
++    const int64_t n_b      = b->ne[1];
++    const int64_t n_as     = index->ne[1];
++    const int64_t n_rows   = dst->ne[0];
++    const int64_t n_used   = ids->ne[0];
++    const int64_t n_tokens = ids->ne[1];
++    const int64_t n_tiles  = b->ne[0]/576; // per row
++
++    float * rotated = (float *) params->wdata; // [n_cols, n_b, n_tokens]
++    for (int64_t i = params->ith; i < n_b*n_tokens; i += params->nth) {
++        ggml_tb_rotate((const float *) ((const char *) b->data + (i/n_b)*b->nb[2] + (i%n_b)*b->nb[1]),
++            (const float *) rot_sign->data, (const float *) rot_q->data, rot_q->ne[0], n_cols/rot_q->ne[0], rotated + i*n_cols);
++    }
++    ggml_barrier(params->threadpool);
++
++    // each thread takes a range of rows of every matrix, and decodes a row once for all the vectors that use it
++    const int64_t r0 = n_rows* params->ith     /params->nth;
++    const int64_t r1 = n_rows*(params->ith + 1)/params->nth;
++
++    std::vector<std::vector<std::pair<int, int>>> uses(n_as);
++    for (int64_t t = 0; t < n_tokens; ++t) {
++        for (int64_t u = 0; u < n_used; ++u) {
++            const int32_t id = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + u*ids->nb[0]);
++            GGML_ASSERT(id >= 0 && id < n_as);
++            uses[id].emplace_back((int) t, (int) u);
++        }
++    }
++
++    float w[576];
++
++    for (int64_t a = 0; a < n_as; ++a) {
++        if (uses[a].empty()) {
++            continue;
++        }
++        const int32_t    first   = ((const int32_t *) index->data)[2*a];
++        const int32_t    rate    = ((const int32_t *) index->data)[2*a + 1];
++        const int64_t    n_words = (144*rate + 31)/32;
++        const uint32_t * words   = (const uint32_t *) data->data + first;
++        const float    * scales  = (const float *) scale->data + a*n_rows;
++        GGML_ASSERT(rate >= 4 && rate <= 8);
++
++        std::vector<float> sums(uses[a].size());
++        for (int64_t r = r0; r < r1; ++r) {
++            std::fill(sums.begin(), sums.end(), 0.0f);
++            for (int64_t j = 0; j < n_tiles; ++j) {
++                ggml_tb_decode_tile(words + (r/32*n_tiles + j)*n_words*32 + r%32, rate, (const int8_t *) codebook->data, w);
++                for (size_t i = 0; i < uses[a].size(); ++i) {
++                    const auto [t, u] = uses[a][i];
++                    const float * x = rotated + (t*n_b + (n_b == 1 ? 0 : u))*n_cols;
++                    float s = 0.0f;
++                    ggml_vec_dot_f32(576, &s, 0, w, 0, x + 576*j, 0, 1);
++                    sums[i] += s;
++                }
++            }
++            for (size_t i = 0; i < uses[a].size(); ++i) {
++                const auto [t, u] = uses[a][i];
++                *(float *) ((char *) dst->data + t*dst->nb[2] + u*dst->nb[1] + r*sizeof(float)) = sums[i]*scales[r];
++            }
++        }
++    }
++}
++
+ // ggml_compute_forward_ssm_conv
+ 
+ static void ggml_compute_forward_ssm_conv_f32(
+@@ -12242,6 +12378,331 @@ static void ggml_compute_forward_internal_saxpy(
+     }
+ }
+ 
++// inkling2: attention over the depth. For each token and query q of src[0], over the states s_k in src[1..]:
++// dst = sum_k softmax_k(dot(rms_norm(s_k), q)/sqrt(n))*rms_norm(s_k), dst is [n, n_tokens, n_queries]
++static void ggml_compute_forward_inkling2_mix(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * query = dst->src[0];
++    const int64_t n   = dst->ne[0];
++    const int64_t n_t = dst->ne[1];
++    const float   eps = ggml_get_op_params_f32(dst, GGML_INTERNAL_OP_PARAMS);
++
++    int n_k = 0;
++    while (1 + n_k < GGML_MAX_SRC && dst->src[1 + n_k]) {
++        GGML_ASSERT(ggml_is_contiguous(dst->src[1 + n_k]));
++        ++n_k;
++    }
++    // optional, for one query: dst = weight*rms_norm(dst), the weight is the last source
++    const float   eps_out = ggml_get_op_params_f32(dst, GGML_INTERNAL_OP_PARAMS + 1);
++    const float * weight  = eps_out > 0.0f ? (const float *) dst->src[n_k--]->data : nullptr;
++    GGML_ASSERT(!weight || query->ne[1] == 1);
++
++    for (int64_t t = n_t*params->ith/params->nth; t < n_t*(params->ith + 1)/params->nth; ++t) {
++        float inv[GGML_MAX_SRC];
++        float w[GGML_MAX_SRC];
++        for (int k = 0; k < n_k; ++k) {
++            const float * s = (const float *) dst->src[1 + k]->data + t*n;
++            float sq = 0.0f;
++            ggml_vec_dot_f32(n, &sq, 0, s, 0, s, 0, 1);
++            inv[k] = 1.0f/sqrtf(sq/n + eps);
++        }
++        for (int64_t q = 0; q < query->ne[1]; ++q) {
++            float peak = -INFINITY;
++            for (int k = 0; k < n_k; ++k) {
++                ggml_vec_dot_f32(n, &w[k], 0, (const float *) dst->src[1 + k]->data + t*n, 0, (const float *) query->data + q*n, 0, 1);
++                w[k] *= inv[k]/sqrtf(n);
++                peak  = std::max(peak, w[k]);
++            }
++            float total = 0.0f;
++            for (int k = 0; k < n_k; ++k) {
++                w[k]   = expf(w[k] - peak);
++                total += w[k];
++            }
++            float * out = (float *) dst->data + (q*n_t + t)*n;
++            ggml_vec_set_f32(n, out, 0.0f);
++            for (int k = 0; k < n_k; ++k) {
++                ggml_vec_mad_f32(n, out, (const float *) dst->src[1 + k]->data + t*n, w[k]*inv[k]/total);
++            }
++            if (weight) {
++                float sq = 0.0f;
++                ggml_vec_dot_f32(n, &sq, 0, out, 0, out, 0, 1);
++                ggml_vec_scale_f32(n, out, 1.0f/sqrtf(sq/n + eps_out));
++                ggml_vec_mul_f32(n, out, out, weight);
++            }
++        }
++    }
++}
++
++// inkling2: dst = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb) * weight, src[0] = [gate; up], src[1] has a weight per row
++static void ggml_compute_forward_inkling2_situ(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const int64_t n    = dst->ne[0];
++    const int64_t rows = ggml_nrows(dst);
++    const float   beta = ggml_get_op_params_f32(dst, GGML_INTERNAL_OP_PARAMS);
++    const float   lb   = ggml_get_op_params_f32(dst, GGML_INTERNAL_OP_PARAMS + 1);
++
++    for (int64_t r = rows*params->ith/params->nth; r < rows*(params->ith + 1)/params->nth; ++r) {
++        const float * g = (const float *) dst->src[0]->data + r*2*n;
++        const float   w = ((const float *) dst->src[1]->data)[r];
++        float       * d = (float *) dst->data + r*n;
++        for (int64_t i = 0; i < n; ++i) {
++            d[i] = beta*tanhf(g[i]/beta)/(1.0f + expf(-g[i]))*lb*tanhf(g[n + i]/lb)*w;
++        }
++    }
++}
++
++// inkling2: causal convolution of each channel with a residual, for one sequence. src: x [n, n_tokens],
++// the n_conv - 1 inputs before it [n_conv - 1, n], weight [n_conv, n],
++// optional residual like x. dst = scale*(x + conv(x)) + residual
++static void ggml_compute_forward_inkling2_conv(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const float * x      = (const float *) dst->src[0]->data;
++    const float * past   = (const float *) dst->src[1]->data;
++    const float * weight = (const float *) dst->src[2]->data;
++    const float * res    = dst->src[3] ? (const float *) dst->src[3]->data : nullptr;
++    const int64_t n      = dst->ne[0];
++    const int64_t n_t    = dst->ne[1];
++    const int64_t n_past = dst->src[2]->ne[0] - 1;
++    const float   scale  = ggml_get_op_params_f32(dst, GGML_INTERNAL_OP_PARAMS);
++
++    for (int64_t t = n_t*params->ith/params->nth; t < n_t*(params->ith + 1)/params->nth; ++t) {
++        for (int64_t c = 0; c < n; ++c) {
++            float sum = x[t*n + c];
++            for (int64_t j = 0; j <= n_past; ++j) {
++                sum += weight[c*(n_past + 1) + j]*(t + j < n_past ? past[c*n_past + t + j] : x[(t + j - n_past)*n + c]);
++            }
++            ((float *) dst->data)[t*n + c] = scale*sum + (res ? res[t*n + c] : 0.0f);
++        }
++    }
++}
++
++// inkling2: dst = (1 - tanh(forget))*x + tanh(gain)*message, src: x, message, gain, forget
++static void ggml_compute_forward_inkling2_gate(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const float * x = (const float *) dst->src[0]->data;
++    const float * m = (const float *) dst->src[1]->data;
++    const float * g = (const float *) dst->src[2]->data;
++    const float * f = (const float *) dst->src[3]->data;
++    const int64_t n = ggml_nelements(dst);
++
++    for (int64_t i = n*params->ith/params->nth; i < n*(params->ith + 1)/params->nth; ++i) {
++        ((float *) dst->data)[i] = (1.0f - tanhf(f[i]))*x[i] + tanhf(g[i])*m[i];
++    }
++}
++
++// inkling2: rotate vectors as ggml_mul_mat_id_tb does and quantize them to int8. src: x [n, n_tokens], sign [n], q.
++// dst is I32 [n/128 + n/4, n_tokens]: a scale (as float) per 128 values, then the values
++static void ggml_compute_forward_inkling2_rot(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * x = dst->src[0];
++    const ggml_tensor * q = dst->src[2];
++    const int64_t n   = x->ne[0];
++    const int64_t n_t = x->ne[1];
++
++    std::vector<float> y(n);
++    for (int64_t t = n_t*params->ith/params->nth; t < n_t*(params->ith + 1)/params->nth; ++t) {
++        ggml_tb_rotate((const float *) x->data + t*n, (const float *) dst->src[1]->data, (const float *) q->data, q->ne[0], n/q->ne[0], y.data());
++
++        float  * scales = (float *) dst->data + t*dst->ne[0];
++        int8_t * values = (int8_t *) (scales + n/128);
++        for (int64_t i = 0; i < n; i += 128) {
++            float peak = 0.0f;
++            for (int64_t j = i; j < i + 128; ++j) {
++                peak = std::max(peak, fabsf(y[j]));
++            }
++            const float inv = peak > 0.0f ? 127.0f/peak : 0.0f;
++            scales[i/128] = peak/127.0f;
++            for (int64_t j = i; j < i + 128; ++j) {
++                values[j] = (int8_t) nearbyintf(y[j]*inv);
++            }
++        }
++    }
++}
++
++// inkling2: multiply a matrix of 3, 4 or 5-bit codes with the vectors of ggml_inkling2_rot. src:
++// - data  I32 [16 + group*bits, n_cols/group, n_rows/32]: for 32 rows and a group of 128 or 64 columns, the F16 scale
++//         of each row, then the codes. 32 codes take `bits` words, first code in the lowest bits. The words of the 32
++//         rows are interleaved
++// - table I32 [1347]: the int8 values of each pair of codes, for 3, 4 and 5 bits, then a factor (as float) for each
++// - y     I32, see above
++static void ggml_compute_forward_inkling2_nf(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * data = dst->src[0];
++    const ggml_tensor * y    = dst->src[2];
++
++    const int64_t n_words  = data->ne[0];
++    const int64_t n_groups = data->ne[1];
++    const int64_t n_rows   = dst->ne[0];
++    const int64_t n_cols   = y->ne[0]*128/33;
++    const int64_t group    = n_cols/n_groups;
++    const int64_t bits     = (n_words - 16)/group;
++    GGML_ASSERT(bits >= 3 && bits <= 5 && n_rows <= data->ne[2]*32);
++
++    const uint32_t * table = (const uint32_t *) dst->src[1]->data + (bits == 3 ? 0 : bits == 4 ? 64 : 320);
++    const float      norm  = ((const float *) dst->src[1]->data)[1344 + bits - 3];
++
++    for (int64_t r = n_rows*params->ith/params->nth; r < n_rows*(params->ith + 1)/params->nth; ++r) {
++        for (int64_t t = 0; t < dst->ne[1]; ++t) {
++            ((float *) dst->data)[t*n_rows + r] = 0.0f;
++        }
++        for (int64_t g = 0; g < n_groups; ++g) {
++            const uint32_t * words = (const uint32_t *) data->data + (r/32*n_groups + g)*n_words;
++            const float      scale = GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) words)[r%32]);
++
++            int8_t w[128];
++            for (int64_t i = 0; i < group; i += 2) {
++                const int64_t pos = i*bits;
++                uint64_t code = words[16 + pos/32*32 + r%32];
++                if (pos%32 + 2*bits > 32) {
++                    code |= (uint64_t) words[16 + (pos/32 + 1)*32 + r%32] << 32;
++                }
++                const uint32_t pair = table[(code >> (pos%32)) & ((1u << (2*bits)) - 1)];
++                w[i]     = (int8_t) (pair & 0xFF);
++                w[i + 1] = (int8_t) (pair >> 8);
++            }
++            for (int64_t t = 0; t < dst->ne[1]; ++t) {
++                const float  * scales = (const float *) y->data + t*y->ne[0];
++                const int8_t * values = (const int8_t *) (scales + n_cols/128) + g*group;
++                int32_t sum = 0;
++                for (int64_t i = 0; i < group; ++i) {
++                    sum += w[i]*values[i];
++                }
++                ((float *) dst->data)[t*n_rows + r] += sum*scale*scales[g*group/128]*norm;
++            }
++        }
++    }
++}
++
++// the inverse of the root mean square of x
++static float ggml_inkling2_inv_rms(const float * x, int64_t n, float eps) {
++    float sq = 0.0f;
++    ggml_vec_dot_f32(n, &sq, 0, x, 0, x, 0, 1);
++    return 1.0f/sqrtf(sq/n + eps);
++}
++
++// inkling2: dst = W*[rms_norm(x); rms_norm(message)]. src: x [n, n_tokens], message [n, n_tokens], W Q8_0 [2*n, rank]
++static void ggml_compute_forward_inkling2_ctrl_down(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * w = dst->src[2];
++    const int64_t n    = dst->src[0]->ne[0];
++    const int64_t rank = dst->ne[0];
++    const float   eps  = ggml_get_op_params_f32(dst, GGML_INTERNAL_OP_PARAMS);
++
++    std::vector<float> row(2*n);
++    for (int64_t r = rank*params->ith/params->nth; r < rank*(params->ith + 1)/params->nth; ++r) {
++        ggml_get_type_traits(w->type)->to_float((const char *) w->data + r*w->nb[1], row.data(), 2*n);
++        for (int64_t t = 0; t < dst->ne[1]; ++t) {
++            float sum = 0.0f;
++            for (int j = 0; j < 2; ++j) {
++                const float * x = (const float *) dst->src[j]->data + t*n;
++                float s = 0.0f;
++                ggml_vec_dot_f32(n, &s, 0, x, 0, row.data() + j*n, 0, 1);
++                sum += s*ggml_inkling2_inv_rms(x, n, eps);
++            }
++            ((float *) dst->data)[t*rank + r] = sum;
++        }
++    }
++}
++
++// inkling2: dst = weight*rms_norm((1 - tanh(Forget*a))*x + tanh(Gain*a)*message).
++// src: x [n, n_tokens], message [n, n_tokens], a [rank, n_tokens], Gain and Forget Q8_0 [rank, n], weight [n]
++static void ggml_compute_forward_inkling2_ctrl_gate(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const int64_t n    = dst->ne[0];
++    const int64_t n_t  = dst->ne[1];
++    const int64_t rank = dst->src[2]->ne[0];
++    const float   eps  = ggml_get_op_params_f32(dst, GGML_INTERNAL_OP_PARAMS);
++
++    std::vector<float> row(rank);
++    for (int64_t t = n_t*params->ith/params->nth; t < n_t*(params->ith + 1)/params->nth; ++t) {
++        const float * a = (const float *) dst->src[2]->data + t*rank;
++        float       * d = (float *) dst->data + t*n;
++        for (int64_t i = 0; i < n; ++i) {
++            float g[2]; // gain, forget
++            for (int j = 0; j < 2; ++j) {
++                const ggml_tensor * w = dst->src[3 + j];
++                ggml_get_type_traits(w->type)->to_float((const char *) w->data + i*w->nb[1], row.data(), rank);
++                ggml_vec_dot_f32(rank, &g[j], 0, row.data(), 0, a, 0, 1);
++            }
++            d[i] = (1.0f - tanhf(g[1]))*((const float *) dst->src[0]->data)[t*n + i] + tanhf(g[0])*((const float *) dst->src[1]->data)[t*n + i];
++        }
++        ggml_vec_scale_f32(n, d, ggml_inkling2_inv_rms(d, n, eps));
++        ggml_vec_mul_f32(n, d, d, (const float *) dst->src[5]->data);
++    }
++}
++
++// inkling2: relative position bias minus a sink logit. src: table [n_rel, n_extent], r [n_rel, n_head, n_tokens],
++// sink [n_head, n_tokens]. dst(i) = dot(table(i), r) - sink, and -sink for i = n_extent
++static void ggml_compute_forward_inkling2_bias(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const int64_t n_rel = dst->src[0]->ne[0];
++    const int64_t n     = dst->ne[0];
++    const int64_t rows  = ggml_nrows(dst);
++
++    for (int64_t r = rows*params->ith/params->nth; r < rows*(params->ith + 1)/params->nth; ++r) {
++        const float sink = ((const float *) dst->src[2]->data)[r];
++        float     * d    = (float *) dst->data + r*n;
++        for (int64_t i = 0; i < n - 1; ++i) {
++            ggml_vec_dot_f32(n_rel, &d[i], 0, (const float *) dst->src[0]->data + i*n_rel, 0, (const float *) dst->src[1]->data + r*n_rel, 0, 1);
++            d[i] -= sink;
++        }
++        d[n - 1] = -sink;
++    }
++}
++
++// inkling2: scale each row down to an L2 norm of at most t: y = x*scale, dst = y*min(1, t/|y|)*tau.
++// src: x [n, n_head, n_tokens], then scale [n, n_head] if flag 1 is set, then tau [n_tokens] if flag 2 is set
++static void ggml_compute_forward_inkling2_clip(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const float   t      = ggml_get_op_params_f32(dst, GGML_INTERNAL_OP_PARAMS);
++    const int     flags  = (int) ggml_get_op_params_f32(dst, GGML_INTERNAL_OP_PARAMS + 1);
++    const float * scale  = flags & 1 ? (const float *) dst->src[1]->data : nullptr;
++    const float * tau    = flags & 2 ? (const float *) dst->src[flags & 1 ? 2 : 1]->data : nullptr;
++    const int64_t n      = dst->ne[0];
++    const int64_t n_head = dst->ne[1];
++    const int64_t rows   = ggml_nrows(dst);
++
++    for (int64_t r = rows*params->ith/params->nth; r < rows*(params->ith + 1)/params->nth; ++r) {
++        float * d = (float *) dst->data + r*n;
++        ggml_vec_cpy_f32(n, d, (const float *) dst->src[0]->data + r*n);
++        if (scale) {
++            ggml_vec_mul_f32(n, d, d, scale + (r%n_head)*n);
++        }
++        float sq = 0.0f;
++        ggml_vec_dot_f32(n, &sq, 0, d, 0, d, 0, 1);
++        ggml_vec_scale_f32(n, d, t/std::max(sqrtf(sq), t)*(tau ? tau[r/n_head] : 1.0f));
++    }
++}
++
++// inkling2: join the results of an output table in 4 parts, src[1..4], in token order. src[0] has the row of each token
++static void ggml_compute_forward_inkling2_unsort(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const int32_t * pos = (const int32_t *) dst->src[0]->data;
++    const int64_t   n   = dst->ne[0];
++
++    for (int64_t t = params->ith; t < dst->ne[1]; t += params->nth) {
++        for (int64_t i = 0; i < n; ++i) {
++            int64_t j = pos[i];
++            int     p = 1;
++            while (j >= dst->src[p]->ne[0]) {
++                j -= dst->src[p++]->ne[0];
++            }
++            ((float *) dst->data)[t*n + i] = ((const float *) dst->src[p]->data)[t*dst->src[p]->ne[0] + j];
++        }
++    }
++}
++
+ typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
+ 
+ static const struct {
+@@ -12249,6 +12710,17 @@ static const struct {
+     ggml_internal_op_fun fun;
+ } ggml_internal_ops[] = {
+     { "ggml_internal_saxpy", ggml_compute_forward_internal_saxpy },
++    { "ggml_inkling2_mix",   ggml_compute_forward_inkling2_mix   },
++    { "ggml_inkling2_situ",  ggml_compute_forward_inkling2_situ  },
++    { "ggml_inkling2_conv",  ggml_compute_forward_inkling2_conv  },
++    { "ggml_inkling2_gate",  ggml_compute_forward_inkling2_gate  },
++    { "ggml_inkling2_rot",   ggml_compute_forward_inkling2_rot   },
++    { "ggml_inkling2_nf",    ggml_compute_forward_inkling2_nf    },
++    { "ggml_inkling2_unsort", ggml_compute_forward_inkling2_unsort },
++    { "ggml_inkling2_bias",  ggml_compute_forward_inkling2_bias  },
++    { "ggml_inkling2_clip",  ggml_compute_forward_inkling2_clip  },
++    { "ggml_inkling2_ctrl_down", ggml_compute_forward_inkling2_ctrl_down },
++    { "ggml_inkling2_ctrl_gate", ggml_compute_forward_inkling2_ctrl_gate },
+ };
+ 
+ static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+index 22017df..c966173 100644
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -91,6 +91,7 @@ void ggml_compute_forward_flash_attn_back(
+         const struct ggml_compute_params * params,
+         const bool masked,
+         struct ggml_tensor * dst);
++void ggml_compute_forward_mul_mat_id_tb(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_ssm_conv(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_ssm_scan(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_win_part(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index dff1f31..91ba02f 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1038,6 +1038,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+ 
+     "MUL_MAT",
+     "MUL_MAT_ID",
++    "MUL_MAT_ID_TB",
+     "OUT_PROD",
+ 
+     "SCALE",
+@@ -1120,7 +1121,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SIGMOID_BACK",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1155,6 +1156,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+ 
+     "X*Y",
+     "X[i]*Y",
++    "X_tb[i]*Y",
+     "X*Y",
+ 
+     "x*v",
+@@ -1237,7 +1239,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sigmoid_back(x)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -5797,6 +5799,48 @@ struct ggml_tensor * ggml_flash_attn_back(
+     return result;
+ }
+ 
++// ggml_mul_mat_id_tb
++
++struct ggml_tensor * ggml_mul_mat_id_tb(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * data,
++        struct ggml_tensor  * index,
++        struct ggml_tensor  * scale,
++        struct ggml_tensor  * codebook,
++        struct ggml_tensor  * rot_sign,
++        struct ggml_tensor  * rot_q,
++        struct ggml_tensor  * b,
++        struct ggml_tensor  * ids) {
++    GGML_ASSERT(data->type == GGML_TYPE_I32 && ggml_is_vector(data));
++    GGML_ASSERT(index->type == GGML_TYPE_I32 && index->ne[0] == 2 && ggml_is_matrix(index) && ggml_is_contiguous(index));
++    GGML_ASSERT(scale->ne[0] % 32 == 0);
++    GGML_ASSERT(scale->type == GGML_TYPE_F32 && scale->ne[1] == index->ne[1] && ggml_is_matrix(scale) && ggml_is_contiguous(scale));
++    GGML_ASSERT(codebook->type == GGML_TYPE_I32 && ggml_is_vector(codebook) && codebook->ne[0] == 1024);
++    GGML_ASSERT(b->type == GGML_TYPE_F32 && b->ne[0] % 576 == 0 && b->ne[3] == 1 && b->nb[0] == sizeof(float));
++    GGML_ASSERT(rot_sign->type == GGML_TYPE_F32 && ggml_is_vector(rot_sign) && rot_sign->ne[0] == b->ne[0]);
++    GGML_ASSERT(rot_q->type == GGML_TYPE_F32 && ggml_is_matrix(rot_q) && ggml_is_contiguous(rot_q) && rot_q->ne[0] == rot_q->ne[1]);
++    GGML_ASSERT(b->ne[0] % rot_q->ne[0] == 0);
++    const int64_t n_h = b->ne[0]/rot_q->ne[0];
++    GGML_ASSERT((n_h & (n_h - 1)) == 0);
++    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_matrix(ids));
++    GGML_ASSERT(ids->ne[1] == b->ne[2]);
++    GGML_ASSERT(b->ne[1] == 1 || b->ne[1] == ids->ne[0]);
++
++    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, scale->ne[0], ids->ne[0], ids->ne[1]);
++
++    result->op     = GGML_OP_MUL_MAT_ID_TB;
++    result->src[0] = data;
++    result->src[1] = b;
++    result->src[2] = ids;
++    result->src[3] = index;
++    result->src[4] = scale;
++    result->src[5] = codebook;
++    result->src[6] = rot_sign;
++    result->src[7] = rot_q;
++
++    return result;
++}
++
+ // ggml_ssm_conv
+ 
+ struct ggml_tensor * ggml_ssm_conv(
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 520f314..e42dd90 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -7032,6 +7032,115 @@ struct test_mul_mat_id : public test_case {
+     }
+ };
+ 
++// GGML_OP_MUL_MAT_ID_TB
++struct test_mul_mat_id_tb : public test_case {
++    const int     n_mats;
++    const int     n_used;
++    const bool    b; // broadcast b matrix
++    const int64_t m;
++    const int64_t n;
++    const int64_t k;
++    const int     rate; // 0: all of them
++
++    std::string vars() override {
++        return VARS_TO_STR7(n_mats, n_used, b, m, n, k, rate);
++    }
++
++    uint64_t op_flops(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return 2 * m * k * n * n_used;
++    }
++
++    // the CUDA backend quantizes the rotated vectors to 8 bits
++    double max_nmse_err() override {
++        return 5e-4;
++    }
++
++    test_mul_mat_id_tb(int n_mats, int n_used, bool b, int64_t m, int64_t n, int64_t k, int rate = 0)
++        : n_mats(n_mats), n_used(n_used), b(b), m(m), n(n), k(k), rate(rate) {}
++
++    int     get_rate (int i) const { return rate ? rate : 4 + i % 5; }
++    int64_t get_words(int i) const { return m*(k/576)*((144*get_rate(i) + 31)/32); }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        int64_t n_words = 0;
++        for (int i = 0; i < n_mats; ++i) {
++            n_words += get_words(i);
++        }
++        ggml_tensor * data     = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_words);
++        ggml_tensor * index    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, n_mats);
++        ggml_tensor * scale    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n_mats);
++        ggml_tensor * codebook = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1024);
++        ggml_tensor * b        = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, this->b ? 1 : n_used, n);
++        ggml_tensor * ids      = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
++        ggml_set_name(data, "data");
++        ggml_set_name(index, "index");
++        ggml_set_name(scale, "scale");
++        ggml_set_name(codebook, "codebook");
++        ggml_set_name(b, "b");
++        ggml_set_name(ids, "ids");
++
++        ggml_tensor * rot_sign = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
++        ggml_tensor * rot_q    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 9, 9);
++        ggml_set_name(rot_sign, "rot_sign");
++        ggml_set_name(rot_q, "rot_q");
++
++        ggml_tensor * out = ggml_mul_mat_id_tb(ctx, data, index, scale, codebook, rot_sign, rot_q, b, ids);
++        ggml_set_name(out, "out");
++        return out;
++    }
++
++    void init_ids(ggml_context * ctx) {
++        std::default_random_engine rng(std::random_device{}());
++        ggml_tensor * ids = ggml_get_tensor(ctx, "ids");
++        std::vector<int32_t> all(n_mats);
++        std::iota(all.begin(), all.end(), 0);
++        for (int64_t i = 0; i < n; ++i) {
++            // some matrices are used far more than others
++            std::sort(all.begin(), all.end());
++            std::shuffle(all.begin(), all.end(), rng);
++            if (n > 100) {
++                std::partial_sort(all.begin(), all.begin() + n_used, all.begin() + std::min(n_mats, 3*n_used));
++            }
++            ggml_backend_tensor_set(ids, all.data(), i*ids->nb[1], n_used*sizeof(int32_t));
++        }
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        std::mt19937 rng(1234);
++        for (const char * name : {"data", "codebook"}) {
++            ggml_tensor * t = ggml_get_tensor(ctx, name);
++            std::vector<uint32_t> v(t->ne[0]);
++            std::generate(v.begin(), v.end(), std::ref(rng));
++            if (t->ne[0] == 1024) {
++                // the codebook has no -128
++                int8_t * c = (int8_t *) v.data();
++                std::replace(c, c + 4*v.size(), (int8_t) -128, (int8_t) -127);
++            }
++            ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
++        }
++        std::vector<int32_t> index;
++        int64_t first = 0;
++        for (int i = 0; i < n_mats; ++i) {
++            index.push_back((int32_t) first);
++            index.push_back(get_rate(i));
++            first += get_words(i);
++        }
++        ggml_backend_tensor_set(ggml_get_tensor(ctx, "index"), index.data(), 0, index.size()*sizeof(int32_t));
++        std::vector<float> sign(k);
++        std::generate(sign.begin(), sign.end(), [&]() { return rng() & 1 ? -1.0f : 1.0f; });
++        ggml_backend_tensor_set(ggml_get_tensor(ctx, "rot_sign"), sign.data(), 0, k*sizeof(float));
++        init_tensor_uniform(ggml_get_tensor(ctx, "rot_q"));
++        init_tensor_uniform(ggml_get_tensor(ctx, "scale"));
++        init_tensor_uniform(ggml_get_tensor(ctx, "b"));
++        init_ids(ctx);
++    }
++
++    void reinit_perf_iter(ggml_context * ctx) override {
++        init_ids(ctx);
++    }
++};
++
+ // MUL_MAT_ID with expert ids repeated within a token's row
+ struct test_mul_mat_id_dup : public test_mul_mat_id {
+     using test_mul_mat_id::test_mul_mat_id;
+@@ -11294,6 +11403,199 @@ struct test_internal_saxpy : public test_case {
+     }
+ };
+ 
++// the internal ops of inkling2
++struct test_inkling2 : public test_case {
++    const std::string name; // mix, situ, conv, gate, bias, clip, ctrl_down or ctrl_gate
++    const int64_t n;
++    const int64_t n_tokens;
++    const int     k; // mix: states, situ: experts, conv: taps, bias and clip: heads, clip: flags in n_q
++    const int     n_q;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "INKLING2_" + name;
++    }
++
++    std::string vars() override { return VARS_TO_STR4(n, n_tokens, k, n_q); }
++
++    test_inkling2(std::string name, int64_t n, int64_t n_tokens, int k = 1, int n_q = 1)
++        : name(name), n(n), n_tokens(n_tokens), k(k), n_q(n_q) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        auto f32 = [&](int64_t ne0, int64_t ne1 = 1, int64_t ne2 = 1) { return ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, ne1, ne2); };
++        std::vector<ggml_tensor *> args;
++        std::array<int64_t, 3> ne = { n, n_tokens, 1 };
++        float params[2] = { 0.0f, 0.0f };
++        if (name == "mix") {
++            args.push_back(f32(n, std::max(n_q, 1)));
++            for (int i = 0; i < k; ++i) {
++                args.push_back(f32(n, n_tokens));
++            }
++            ne[2] = std::max(n_q, 1);
++            params[0] = 1e-6f;
++            if (n_q == 0) { // one query, with a norm
++                args.push_back(f32(n));
++                params[1] = 1e-5f;
++            }
++        } else if (name == "situ") {
++            args = { f32(2*n, k, n_tokens), f32(1, k, n_tokens) };
++            ne = { n, k, n_tokens };
++            params[0] = 4.0f;
++            params[1] = 25.0f;
++        } else if (name == "conv") {
++            args = { f32(n, n_tokens), f32(k - 1, n), f32(k, n) };
++            if (n_q > 1) {
++                args.push_back(f32(n, n_tokens)); // residual
++            }
++            params[0] = 0.5f;
++        } else if (name == "bias") {
++            args = { f32(16, n - 1), f32(16, k, n_tokens), f32(k, n_tokens) };
++            ne = { n, k, n_tokens };
++        } else if (name == "ctrl_down") {
++            args = { f32(n, n_tokens), f32(n, n_tokens), ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 2*n, k) };
++            ne = { k, n_tokens, 1 };
++            params[0] = 1e-6f;
++        } else if (name == "ctrl_gate") {
++            args = { f32(n, n_tokens), f32(n, n_tokens), f32(k, n_tokens), ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n), ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n), f32(n) };
++            params[0] = 1e-6f;
++        } else if (name == "clip") {
++            args = { f32(n, k, n_tokens) };
++            if (n_q & 1) {
++                args.push_back(f32(n, k));
++            }
++            if (n_q & 2) {
++                args.push_back(f32(1, 1, n_tokens));
++            }
++            ne = { n, k, n_tokens };
++            params[0] = n == 128 ? 4.0f : 2.0f; // clips some of the rows
++            params[1] = n_q;
++        } else {
++            args = { f32(n, n_tokens), f32(n, n_tokens), f32(n, n_tokens), f32(n, n_tokens) };
++        }
++        static const std::map<std::string, const char *> ids = {
++            { "mix", "ggml_inkling2_mix" }, { "situ", "ggml_inkling2_situ" }, { "conv", "ggml_inkling2_conv" }, { "gate", "ggml_inkling2_gate" },
++            { "bias", "ggml_inkling2_bias" }, { "clip", "ggml_inkling2_clip" },
++            { "ctrl_down", "ggml_inkling2_ctrl_down" }, { "ctrl_gate", "ggml_inkling2_ctrl_gate" },
++        };
++        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2], 1, args.data(), args.size(), nullptr, GGML_N_TASKS_MAX, const_cast<char *>(ids.at(name)));
++        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
++        return out;
++    }
++};
++
++// ggml_inkling2_rot and ggml_inkling2_nf
++struct test_inkling2_nf : public test_case {
++    const int64_t m;
++    const int64_t n;
++    const int64_t k;
++    const int     bits;
++    const int64_t group;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "INKLING2_nf";
++    }
++
++    std::string vars() override { return VARS_TO_STR4(m, n, k, bits); }
++
++    uint64_t op_flops(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return 2 * m * k * n;
++    }
++
++    // a rounded value can differ by one
++    double max_nmse_err() override { return 5e-5; }
++
++    bool run_whole_graph() override { return true; }
++
++    test_inkling2_nf(int64_t m, int64_t n, int64_t k, int bits)
++        : m(m), n(n), k(k), bits(bits), group(bits == 5 ? 64 : 128) {}
++
++    static ggml_tensor * op(ggml_context * ctx, const char * id, ggml_type type, int64_t ne0, int64_t ne1, std::vector<ggml_tensor *> args) {
++        return ggml_custom_4d(ctx, type, ne0, ne1, 1, 1, args.data(), args.size(), nullptr, GGML_N_TASKS_MAX, const_cast<char *>(id));
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t n_q = k == 3072 ? 3 : 9;
++        ggml_tensor * data  = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 16 + group*bits, k/group, m/32);
++        ggml_tensor * table = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1347);
++        ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
++        ggml_tensor * sign  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
++        ggml_tensor * q     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_q, n_q);
++        ggml_set_name(data, "data");
++        ggml_set_name(table, "table");
++        ggml_set_name(sign, "sign");
++
++        ggml_tensor * y = op(ctx, "ggml_inkling2_rot", GGML_TYPE_I32, k/128 + k/4, n, { x, sign, q });
++        return op(ctx, "ggml_inkling2_nf", GGML_TYPE_F32, m, n, { data, table, y });
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        std::mt19937 rng(1234);
++        std::uniform_real_distribution<float> scale(0.01f, 1.0f);
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->op != GGML_OP_NONE) {
++                continue;
++            }
++            std::vector<uint32_t> v(ggml_nelements(t));
++            if (strcmp(t->name, "data") == 0) {
++                std::generate(v.begin(), v.end(), std::ref(rng));
++                for (size_t i = 0; i < v.size(); i += t->ne[0]) {
++                    for (int j = 0; j < 32; ++j) {
++                        ((ggml_fp16_t *) &v[i])[j] = ggml_fp32_to_fp16(scale(rng));
++                    }
++                }
++            } else if (strcmp(t->name, "table") == 0) {
++                std::generate(v.begin(), v.end(), [&]() { return (rng() % 255 + 129) % 256 | ((rng() % 255 + 129) % 256) << 8; });
++                std::generate((float *) &v[1344], (float *) &v[1344] + 3, [&]() { return scale(rng); });
++            } else if (strcmp(t->name, "sign") == 0) {
++                std::generate((float *) v.data(), (float *) v.data() + v.size(), [&]() { return rng() & 1 ? -1.0f : 1.0f; });
++            } else {
++                init_tensor_uniform(t);
++                continue;
++            }
++            ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
++        }
++    }
++};
++
++// ggml_inkling2_unsort
++struct test_inkling2_unsort : public test_case {
++    const std::array<int64_t, 4> parts;
++    const int64_t n;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "INKLING2_unsort";
++    }
++
++    std::string vars() override { return VARS_TO_STR2(parts, n); }
++
++    test_inkling2_unsort(std::array<int64_t, 4> parts, int64_t n) : parts(parts), n(n) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t total = parts[0] + parts[1] + parts[2] + parts[3];
++        std::vector<ggml_tensor *> args = { ggml_new_tensor_1d(ctx, GGML_TYPE_I32, total) };
++        for (int64_t p : parts) {
++            args.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p, n));
++        }
++        return test_inkling2_nf::op(ctx, "ggml_inkling2_unsort", GGML_TYPE_F32, total, n, args);
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->type != GGML_TYPE_I32) {
++                init_tensor_uniform(t);
++                continue;
++            }
++            std::vector<int32_t> pos(t->ne[0]);
++            std::iota(pos.begin(), pos.end(), 0);
++            std::shuffle(pos.begin(), pos.end(), std::mt19937(1234));
++            ggml_backend_tensor_set(t, pos.data(), 0, ggml_nbytes(t));
++        }
++    }
++};
++
+ // GGML_OP_SOLVE_TRI
+ struct test_solve_tri : public test_case {
+     const ggml_type              type;
+@@ -13631,6 +13933,53 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    for (int n_tokens : { 1, 2, 3, 4, 7, 17 }) {
++        for (int k = 1; k <= 8; ++k) {
++            test_cases.emplace_back(new test_inkling2("mix", 2304, n_tokens, k, 1 + k % 4));
++            if (k < 8) {
++                test_cases.emplace_back(new test_inkling2("mix", 2304, n_tokens, k, 0));
++            }
++        }
++        test_cases.emplace_back(new test_inkling2("mix", 300, n_tokens, 3, 4));
++        test_cases.emplace_back(new test_inkling2("situ", 1152, n_tokens, 8));
++        test_cases.emplace_back(new test_inkling2("situ", 100, n_tokens, 3));
++        test_cases.emplace_back(new test_inkling2("conv", 2304, n_tokens, 4));
++        test_cases.emplace_back(new test_inkling2("conv", 100, n_tokens, 3));
++        test_cases.emplace_back(new test_inkling2("conv", 2304, n_tokens, 4, 2));
++        test_cases.emplace_back(new test_inkling2("gate", 2304, n_tokens));
++        test_cases.emplace_back(new test_inkling2("gate", 100, n_tokens));
++        test_cases.emplace_back(new test_inkling2("bias", 1025, n_tokens, 24));
++        test_cases.emplace_back(new test_inkling2("bias", 100, n_tokens, 3));
++        for (int rank : { 64, 128 }) {
++            test_cases.emplace_back(new test_inkling2("ctrl_down", 2304, n_tokens, rank));
++            test_cases.emplace_back(new test_inkling2("ctrl_down", 128, n_tokens, rank));
++            test_cases.emplace_back(new test_inkling2("ctrl_gate", 2304, n_tokens, rank));
++            test_cases.emplace_back(new test_inkling2("ctrl_gate", 128, n_tokens, rank));
++        }
++        for (int flags = 0; flags < 4; ++flags) {
++            test_cases.emplace_back(new test_inkling2("clip", 128, n_tokens, 24, flags));
++            test_cases.emplace_back(new test_inkling2("clip", 16, n_tokens, 24, flags));
++        }
++        for (int bits : { 3, 4, 5 }) {
++            test_cases.emplace_back(new test_inkling2_nf(1024, n_tokens, 2304, bits));
++            test_cases.emplace_back(new test_inkling2_nf(2304, n_tokens, 3072, bits));
++            test_cases.emplace_back(new test_inkling2_nf(32,   n_tokens, 2304, bits));
++        }
++        test_cases.emplace_back(new test_inkling2_unsort({ 128, 256, 300, 58 }, n_tokens));
++    }
++    test_cases.emplace_back(new test_mul_mat_id_tb(128, 8, true,  128, 512, 2304));
++    test_cases.emplace_back(new test_mul_mat_id_tb(128, 8, false, 128, 512, 1152));
++    test_cases.emplace_back(new test_mul_mat_id_tb(1,   1, false, 640, 300, 2304));
++    for (int rate = 4; rate <= 8; ++rate) {
++        test_cases.emplace_back(new test_mul_mat_id_tb(2, 2, true, 64, 1, 576, rate));
++    }
++    for (bool b : {false, true}) {
++        for (int n : {1, 2, 5, 8, 33, 200}) {
++            test_cases.emplace_back(new test_mul_mat_id_tb(16, 3, b, 96, n, 1152));
++            test_cases.emplace_back(new test_mul_mat_id_tb(5, 5, b, 256, n, 2304));
++        }
++    }
++
+     for (int64_t d_conv : {2, 3, 4, 7, 9}) {
+         for (int64_t d_inner: {1024, 1536, 2048}) {
+             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}));
+@@ -16630,6 +16979,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     }
+ 
+     // Examples from granite-4.0-h-1b/ggml-model-Q8_0.gguf
++    for (int bs : {1, 32, 512}) {
++        test_cases.emplace_back(new test_inkling2_nf(3072, bs, 2304, 4));
++        test_cases.emplace_back(new test_inkling2_nf(1024, bs, 2304, 5));
++        test_cases.emplace_back(new test_inkling2_nf(2304, bs, 3072, 4));
++        test_cases.emplace_back(new test_mul_mat_id_tb(128, 8, true,  2304, bs, 2304));
++        test_cases.emplace_back(new test_mul_mat_id_tb(128, 8, false, 2304, bs, 1152));
++    }
+     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {515, 3328, 1, 1}, {4, 3328, 1, 1})); // prefill
+     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {937, 8192, 1, 1}, {4, 8192, 1, 1})); // prefill
+     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4,   3328, 1, 1}, {4, 3328, 1, 1})); // generate
