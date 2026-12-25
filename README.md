@@ -16,7 +16,7 @@ Needs CUDA 12 (13 dropped Pascal), gcc-13/g++-13, cmake, ninja and git; for the 
     ./test.sh bench         # speed, with the server stopped
     python3 stress.py       # long prompt and parallel requests, with the server running
 
-`PORT`, `CTX`, `DRAFT` and `P_MIN` change the server's defaults. `CUDA_ARCH` is the target of the build (61: Pascal).
+`PORT`, `CTX`, `DRAFT`, `P_MIN` and `KV` change the server's defaults. `CUDA_ARCH` is the target of the build (61: Pascal).
 
 ## Layout
 
@@ -44,6 +44,19 @@ What mattered, measured with small benchmarks of single kernels:
   runs independent nodes of the same op in one launch, with the same results.
 - Fixed draft lengths suit either code or prose. Fermion's DSpark head has no confidence head, `P_MIN` uses the
   probabilities of the draft in its place, after the confidence scheduling of DeepSeek's DSpark.
+
+## KV cache
+
+llama.cpp rotates keys and values with a Hadamard matrix before it quantizes them, the idea of PolarQuant and TurboQuant.
+Compared to f16 on 10k predicted tokens (contexts of 4096). Sizes are for a context of 65536:
+
+| `KV` | cache | KL divergence | without rotation | same top token |
+|---|---|---|---|---|
+| `f16` | 2768 MiB | 0.0031 (other batch size) | | 98.0% |
+| `q8_0` (default) | 1470 MiB | 0.0035 | 0.0036 | 98.0% |
+| `q4_0` | 778 MiB | 0.0106 | 0.0202 | 96.5% |
+
+Generation is 3 to 7% slower than with f16. Scales with the least squared error made little difference for q4_0 (0.0100).
 
 ## Origin and trust
 
