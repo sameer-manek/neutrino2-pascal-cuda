@@ -1,6 +1,6 @@
 """Checks on a running server: recall over a long prompt, and parallel requests."""
 from pathlib import Path
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 import json, urllib.request, concurrent.futures as cf, random
 def ask(p, n=800):
     r = urllib.request.Request("http://127.0.0.1:8090/v1/chat/completions", json.dumps({"messages":[{"role":"user","content":p}],"max_tokens":n,"temperature":0}).encode(), {"Content-Type":"application/json"})

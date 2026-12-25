@@ -9,7 +9,7 @@
                  its token tables from the main weights. Also needs the patches.
   --verify       compare this file's decoders with Fermion's own on a sample of every tensor kind.
 
-Needs the fermion-research 0.3.x wheel for this Python version, unpacked and on PYTHONPATH (the flake does
+Needs the fermion-research 0.3.x wheel for this Python version, unpacked and on PYTHONPATH (convert.sh does
 that). It supplies the tokenizer, the chat template and the constants of the format: rotation factors,
 codebook expansion and quantizer centroids. FORMAT.md documents the layout.
 

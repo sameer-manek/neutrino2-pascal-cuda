@@ -1,7 +1,7 @@
 # Neutrino-2 server weight format
 
 Notes on `neutrino-2-server.weights` (4,795,427,584 bytes), worked out from its manifest and by comparing
-decoded tensors with Fermion's own loader. `convert_neutrino2_to_gguf.py --verify` repeats that comparison.
+decoded tensors with Fermion's own loader. `convert.py --verify` repeats that comparison.
 
 ## Container
 

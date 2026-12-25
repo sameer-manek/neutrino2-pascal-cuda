@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 the neutrino2-cuda authors
+Copyright (c) 2026 the neutrino2-pascal-cuda authors
 Copyright (c) 2026 Daniel Oliveira (neutrino2-vulkan, from which parts are derived)
 Copyright (c) 2023-2026 The ggml authors (llama.cpp, which the patch modifies)
 
