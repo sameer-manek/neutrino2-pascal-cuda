@@ -17,7 +17,7 @@ becomes about 50 for prose and 60 to 70 for code. It has a context of 128k token
 Neutrino-2 is small on disk because its weights are heavily compressed, to 1.34 bits per weight on average for the
 experts. A GPU has to decode them while it computes, and stock llama.cpp cannot read this format.
 
-This project is [llama.cpp](https://github.com/ggml-org/llama.cpp) v1.1.1 (a pinned commit), five patches, and CUDA kernels
+This project is [llama.cpp](https://github.com/ggml-org/llama.cpp) v1.1.1 (a pinned commit), six patches, and CUDA kernels
 that decode the weights on the fly. The model is Inkling-2-Mini inside: 24 layers of weights, of which the middle 12 run
 three times, so every token passes through 48 layers. All three passes always run here; nothing is skipped to gain speed.
 
@@ -50,6 +50,7 @@ Set these as environment variables, for example `CTX=65536 ./serve.sh start`:
 | `KV` | `q8_0` | precision of the KV cache: `f16`, `q8_0` or `q4_0` |
 | `DRAFT` | 3 | most tokens to guess ahead, 0 turns drafting off |
 | `P_MIN` | 0.3 | stop guessing when the guesses are less likely than this to be right |
+| `DRY` | 0.5 | how strongly to discourage repeating passages of over 20 tokens, 0 turns it off |
 | `PORT` | 8090 | port of the server |
 
 `CUDA_ARCH` sets the target of the build in `setup.sh` (61: Pascal). Other cards are untested.
@@ -85,6 +86,13 @@ of these kernels. Drafting comes on top.
    values first so that they compress well, the idea of PolarQuant and TurboQuant. This is what makes room for 128k tokens.
 6. **Fix a crash.** With parallel requests and drafting, llama.cpp could move the state of a conversation without the
    snapshots needed to undo wrong guesses, and stopped with "failed to remove sequence". Patch 5 prevents that move.
+7. **Read the 8-bit cache in place.** To check a few guesses, llama.cpp's attention first converted the whole KV cache to
+   16 bits, at every step and for every token of the conversation. In long chats that ate most of the gain from drafting.
+   Patch 6 uses the kernel that reads the cache directly for up to 8 tokens, with 4 threads per dot product instead of 32.
+
+The model sometimes gets stuck repeating itself, mostly in chats of over 100k tokens. `serve.sh` therefore turns on a gentle
+DRY sampler. In a small test it did not hurt copying a 35-line program, while a stricter one and a repeat penalty of 1.1 did.
+How much it helps against loops has not been measured.
 
 Tried and dropped: lookup tables without cache conflicts (slower than plain ones), and scales with the least squared error
 for the 4-bit cache (hardly better).
@@ -104,17 +112,31 @@ GTX 1080 Ti at 150 W:
 
 Short prompts, one request at a time. Parallel requests share the speed.
 
+### Long chats
+
+Time per generation step with drafting and the 8-bit cache, before and after patch 6. One run of 300 tokens each:
+
+| Context | Code | Prose |
+|---|---|---|
+| 60k tokens | 73.5 to 62.6 ms | 74.6 to 64.0 ms |
+| 120k tokens | 103.7 to 77.2 ms | 117.3 to 76.6 ms |
+
+A step gives one token plus the guesses that were right, so tokens per second also vary with the text. In short chats there
+was no clear difference. Against an `f16` cache, on 12k predicted tokens, the top token is the same for 98.6% with the patch
+and 98.7% without, and the KL divergence is 0.00184 and 0.00180.
+
 ### Long prompts
 
-Six codes hidden in a long prompt of source code, with the 8-bit cache and drafting:
+Six part numbers hidden in a long prompt of source code, with the 8-bit cache and drafting:
 
-| Prompt | Codes recalled | Reading | Generating |
-|---|---|---|---|
-| 60k tokens | 6 of 6 | 346 tok/s | 28.7 tok/s |
-| 122k tokens | 6 of 6 | 252 tok/s | 20.9 tok/s |
+| Prompt | Numbers recalled | Reading | Generating | without patch 6 |
+|---|---|---|---|---|
+| 60k tokens | 6 of 6 | 335 tok/s | 38.1 tok/s | 28.8 tok/s |
+| 122k tokens | 6 of 6 | 250 tok/s | 27.7 tok/s | 20.4 tok/s |
 
 The server takes 9.0 GB of GPU memory with a context of 128k. A prompt of 122k tokens takes about 8 minutes to read. Later
 messages only read what is new. This shows that the model can find facts, not how well it reasons over so much text.
+An earlier wording asked for "access codes", which the model sometimes refused to list, with and without patch 6.
 
 ### KV cache precision
 
@@ -132,7 +154,7 @@ So 8 bits cost about as much accuracy as a different batch size does. Generation
 
 | Test | What it checks | Last result |
 |---|---|---|
-| `./test.sh` | each of the 11 kernel groups against the CPU reference | all pass |
+| `./test.sh` | each of the 11 kernel groups and the attention against the CPU reference | all pass |
 | `python3 tests/stress.py` | recall over a prompt of 23k tokens, then six questions, four at a time | correct, 6 of 6 |
 | `python3 tests/overlap.py` | 24 overlapping requests of mixed lengths, which used to crash the server | 24 of 24 |
 | `python3 tests/long_context.py 122000` | the long prompt test above | 6 of 6 |
@@ -155,6 +177,7 @@ to publish yet.
 - `patches/3-cuda-dispatch.patch`: hooks the kernels into llama.cpp's CUDA backend.
 - `patches/4-draft-confidence.patch`: ends a draft early (idea 4).
 - `patches/5-draft-rollback.patch`: the crash fix (idea 6).
+- `patches/6-draft-attention.patch`: faster drafting in long chats (idea 7). `NEUTRINO_VEC_BATCH=0` turns it off.
 - `convert.py`, `convert.sh`, `FORMAT.md`: the converter, and a description of the weight format.
 - `setup.sh`, `serve.sh`, `test.sh`, `tests/`: build, run and check it.
 
