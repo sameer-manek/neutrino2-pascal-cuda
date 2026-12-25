@@ -1,16 +1,17 @@
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index fbac41f..73f99df 100644
+index fbac41f..a925198 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -2,6 +2,7 @@
+@@ -2,6 +2,8 @@
  #include "ggml-impl.h"
  #include "ggml-backend-impl.h"
  
 +#include "ggml-cuda/mul-mat-id-tb.cuh"
++#include "ggml-cuda/inkling2-nf.cuh"
  #include "ggml-cuda/allreduce.cuh"
  #include "ggml-cuda/common.cuh"
  #include "ggml-cuda/graph.cuh"
-@@ -2940,6 +2941,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2940,6 +2942,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
          case GGML_OP_TOP_K_MASK:
              ggml_cuda_op_top_k_mask(ctx, dst);
              break;
@@ -20,7 +21,31 @@ index fbac41f..73f99df 100644
          case GGML_OP_CUSTOM:
              if (!ggml_cuda_op_internal(ctx, dst)) {
                  return false;
-@@ -4676,6 +4680,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -3385,6 +3390,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 stream_ctx.concurrent_events.clear();
+             }
+ 
++            std::unordered_set<const ggml_tensor *> batched; // nodes that were computed together with an earlier one
++
+             for (int i = 0; i < cgraph->n_nodes; i++) {
+                 ggml_tensor * node = cgraph->nodes[i];
+ #ifdef USE_CUDA_GRAPH
+@@ -3436,6 +3443,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     continue;
+                 }
+ 
++                if (batched.count(node)) {
++                    continue;
++                }
++                if (!ggml_cuda_fusion_disabled() && stream_ctx.concurrent_events.empty() &&
++                        ggml_cuda_inkling2_batch(*cuda_ctx, cgraph, i, batched)) {
++                    continue;
++                }
++
+                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+ 
+                 if (nodes_to_skip != 0) {
+@@ -4676,6 +4691,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
          case GGML_OP_TOP_K_MASK:
              return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;

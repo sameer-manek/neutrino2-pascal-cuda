@@ -1,0 +1,49 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index db54aef..2529a51 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1379,6 +1379,10 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+     // it comes back from the injection as h_nextn, kept for the last ctx_rows positions of each sequence
+     bool has_markov_context = false;
+     size_t ctx_rows = 0;
++
++    // without a confidence head, p_min is the least probability that a token and all before it are accepted,
++    // as far as the draft's own probabilities tell
++    bool use_draft_prob = false;
+     std::vector<float>     ctx_embd;
+     std::vector<llama_pos> ctx_pos;
+ 
+@@ -1418,7 +1422,8 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+                 llama_model_meta_val_str(model_dft, "dflash.has_confidence_head", buf, sizeof(buf)) < 0 ||
+                 std::strcmp(buf, "true") == 0;
+             if (!has_conf) {
+-                throw std::runtime_error("DSpark draft has no confidence head: please set --spec-draft-p-min 0");
++                use_draft_prob = true;
++                LOG_INF("%s: no confidence head, using the probabilities of the draft with p_min=%.2f\n", __func__, this->params.p_min);
+             }
+         }
+ 
+@@ -1595,7 +1600,8 @@ public:
+             }
+ 
+             // DSpark: read from the first draft slot, truncate below the confidence threshold
+-            const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
++            const float * conf = params.p_min > 0.0f && !use_draft_prob ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
++            float p_all = 1.0f; // of all tokens so far
+             for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+                 const int32_t idx = beg + i;
+ 
+@@ -1615,6 +1621,13 @@ public:
+ 
+                 const llama_token id = cur_p->data[0].id;
+ 
++                if (use_draft_prob) {
++                    p_all *= cur_p->data[0].p;
++                    if (p_all < params.p_min) {
++                        break;
++                    }
++                }
++
+                 common_sampler_accept(smpl, id, true);
+ 
+                 result.push_back(id);

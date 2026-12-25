@@ -16,7 +16,7 @@ Needs CUDA 12 (13 dropped Pascal), gcc-13/g++-13, cmake, ninja and git; for the 
     ./test.sh bench         # speed, with the server stopped
     python3 stress.py       # long prompt and parallel requests, with the server running
 
-`PORT`, `CTX` and `DRAFT` change the server's defaults. `CUDA_ARCH` is the target of the build (61: Pascal).
+`PORT`, `CTX`, `DRAFT` and `P_MIN` change the server's defaults. `CUDA_ARCH` is the target of the build (61: Pascal).
 
 ## Layout
 
@@ -25,9 +25,24 @@ Needs CUDA 12 (13 dropped Pascal), gcc-13/g++-13, cmake, ninja and git; for the 
 - `patches/1-ops.patch`: the operations in ggml, their CPU reference and their tests.
 - `patches/2-model.patch`: the model, the draft head and the loader.
 - `patches/3-cuda-dispatch.patch`: hooks the kernels into llama.cpp's CUDA backend.
+- `patches/4-draft-confidence.patch`: ends a draft early when its own probabilities say it will be rejected.
 - `convert.py`, `FORMAT.md`: the converter and the GGUF layout.
 
 Edit `cuda/` and `patches/`, not `build/llama.cpp`: setup.sh resets that tree every time.
+
+## Speed on Pascal
+
+GTX 1080 Ti at 150 W, `./test.sh bench`: 715 tok/s for a prompt of 512 tokens, 46 tok/s generated without drafting.
+
+What mattered, measured with small benchmarks of single kernels:
+
+- Pack the vectors of a batch into shared memory. Read directly, each misses the L1 cache every few steps (2x).
+- 16-bit multiplications are one instruction, 32-bit ones three, and shifts run at half rate. The compiler undoes the
+  cheap forms, so `tb_decoder` pins them with inline PTX.
+- llama.cpp has no CUDA graphs on Pascal and small launches leave most of the GPU idle: `ggml_cuda_inkling2_batch`
+  runs independent nodes of the same op in one launch, with the same results.
+- Fixed draft lengths suit either code or prose. Fermion's DSpark head has no confidence head, `P_MIN` uses the
+  probabilities of the draft in its place, after the confidence scheduling of DeepSeek's DSpark.
 
 ## Origin and trust
 
