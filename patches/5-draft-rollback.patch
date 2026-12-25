@@ -1,0 +1,103 @@
+diff --git a/src/llama-memory-hybrid-iswa.cpp b/src/llama-memory-hybrid-iswa.cpp
+index 569a09e..e96d026 100644
+--- a/src/llama-memory-hybrid-iswa.cpp
++++ b/src/llama-memory-hybrid-iswa.cpp
+@@ -66,6 +66,10 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
+     )) {}
+ 
+ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
++    // a ubatch needs the recurrent states of its sequences next to each other. That can move the state of a sequence that
++    // is already done, without its rollback snapshots: then split by sequence, which moves nothing
++    bool by_seq = embd_all;
++
+     do {
+         balloc.split_reset();
+ 
+@@ -75,7 +79,7 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
+         while (true) {
+             llama_ubatch ubatch;
+ 
+-            if (embd_all) {
++            if (by_seq) {
+                 // if all tokens are output, split by sequence
+                 ubatch = balloc.split_seq(n_ubatch);
+             } else {
+@@ -103,12 +107,18 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
+         }
+ 
+         // prepare the recurrent batches first
+-        if (!mem_recr->prepare(ubatches)) {
++        bool snapshots_lost = false;
++        if (!mem_recr->prepare(ubatches, &snapshots_lost)) {
+             // TODO: will the recurrent cache be in an undefined context at this point?
+             LLAMA_LOG_ERROR("%s: failed to prepare recurrent ubatches\n", __func__);
+             return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+         }
+ 
++        if (snapshots_lost && !by_seq) {
++            by_seq = true;
++            continue;
++        }
++
+         // prepare the attention cache (iswa version returns both base and swa slot infos)
+         auto sinfos_base = mem_attn->get_base()->prepare(ubatches);
+         if (sinfos_base.empty()) {
+@@ -124,7 +134,7 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
+ 
+         return std::make_unique<llama_memory_hybrid_iswa_context>(
+                 this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches));
+-    } while(false);
++    } while (true);
+ 
+     return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+ }
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index 0af0557..cd48ee6 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -530,7 +530,7 @@ llama_memory_context_ptr llama_memory_recurrent::init_update(llama_context * lct
+     return std::make_unique<llama_memory_recurrent_context>(LLAMA_MEMORY_STATUS_NO_UPDATE);
+ }
+ 
+-bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches) {
++bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches, bool * snapshots_lost) {
+     // simply remember the full state because it is very small for this type of cache
+     // TODO: optimize
+     auto org_cells = cells;
+@@ -546,6 +546,22 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
+         }
+     }
+ 
++    if (snapshots_lost) {
++        *snapshots_lost = false;
++        std::map<llama_seq_id, uint32_t> rs_max; // after the last ubatch of each sequence
++        for (const auto & ubatch : ubatches) {
++            for (uint32_t s = 0; s < ubatch.n_seqs; ++s) {
++                rs_max[ubatch.seq_id[s*ubatch.n_seq_tokens][0]] = ubatch.n_seq_tokens <= n_rs_seq + 1 ? ubatch.n_seq_tokens - 1 : 0;
++            }
++        }
++        for (const auto & [seq_id, n] : rs_max) {
++            const int32_t tail = success ? cells[seq_id].tail : -1;
++            if (tail >= 0 && cells[tail].rs_max < n) {
++                *snapshots_lost = true;
++            }
++        }
++    }
++
+     // restore the original state
+     cells = std::move(org_cells);
+     used = org_used;
+diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
+index f444b9b..6b02db4 100644
+--- a/src/llama-memory-recurrent.h
++++ b/src/llama-memory-recurrent.h
+@@ -56,7 +56,8 @@ public:
+ 
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+ 
+-    bool prepare(const std::vector<llama_ubatch> & ubatches);
++    // snapshots_lost: whether a sequence is moved after its last ubatch, which leaves its rollback snapshots behind
++    bool prepare(const std::vector<llama_ubatch> & ubatches, bool * snapshots_lost = nullptr);
+ 
+     // find a contiguous slot of memory cells and emplace the ubatch there
+     bool find_slot(const llama_ubatch & ubatch);

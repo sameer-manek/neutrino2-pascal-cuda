@@ -26,6 +26,7 @@ Needs CUDA 12 (13 dropped Pascal), gcc-13/g++-13, cmake, ninja and git; for the 
 - `patches/2-model.patch`: the model, the draft head and the loader.
 - `patches/3-cuda-dispatch.patch`: hooks the kernels into llama.cpp's CUDA backend.
 - `patches/4-draft-confidence.patch`: ends a draft early when its own probabilities say it will be rejected.
+- `patches/5-draft-rollback.patch`: fixes a crash of llama.cpp with parallel requests and drafting, "failed to remove sequence".
 - `convert.py`, `FORMAT.md`: the converter and the GGUF layout.
 
 Edit `cuda/` and `patches/`, not `build/llama.cpp`: setup.sh resets that tree every time.
