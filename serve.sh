@@ -6,7 +6,7 @@
 # q8_0, q4_0 (less memory, less accurate) or f16.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd); M=${FERMION_MODEL_DIR:-$HOME/.fermion/models}
-PORT=${PORT:-8090} CTX=${CTX:-65536} DRAFT=${DRAFT:-3} P_MIN=${P_MIN:-0.3} KV=${KV:-q8_0}
+PORT=${PORT:-8090} CTX=${CTX:-131072} DRAFT=${DRAFT:-3} P_MIN=${P_MIN:-0.3} KV=${KV:-q8_0}
 case ${1:-} in
   stop) exec systemctl --user stop neutrino2 ;;
   start)
