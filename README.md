@@ -63,20 +63,10 @@ can use all of it and the answer comes back empty: raise `max_tokens`, or lower 
 
 Use a smaller context and a single slot:
 
-    CTX=32768 ./serve.sh -np 1
+    CTX=65536 ./serve.sh -np 1
 
-GPU memory at its peak with the `q8_0` cache and one slot, as
-[reported](https://github.com/sameer-manek/neutrino2-pascal-cuda/issues/1) from a GTX 1080 with 8 GB:
-
-| Context | Drafting | GPU memory |
-|---|---|---|
-| 16k | off | 5.3 GB |
-| 32k | off | 5.7 GB |
-| 32k | on | 6.3 GB |
-| 64k | on | 7.0 GB |
-
-That card found the facts hidden in prompts of 4k and 16k tokens. 64k was only tried there with a short prompt. On the
-GTX 1080 Ti, a 60k prompt at that size took 7.1 GB.
+With drafting and the `q8_0` cache this takes about 7 GB, or 6.3 GB with `CTX=32768`. It was tested on a
+[GTX 1080](#gtx-1080-8-gb-by-kgoldenboy).
 
 ## Hardware
 
@@ -108,23 +98,6 @@ with drafting, compared to 150 W and normal clocks, where two runs differed by u
 | 300 W | 5505 MHz | +100 MHz | +5% | +5% | +6% |
 
 Even with a cap of 300 W the card never drew more than 157 W. At 150 W, faster memory takes power away from the core.
-
-### Tested on 8 GB Pascal (GTX 1080, `sm_61`)
-
-This also fits 100% on an **8 GB GTX 1080** by lowering `CTX` from the 128k default (while keeping `KV=q8_0` and the draft head enabled):
-
-| Setting | Peak VRAM (with draft) | Notes |
-|---|---:|---|
-| `CTX=32768 KV=q8_0` | **6,257 MiB** | Comfortable 8 GB headroom |
-| `CTX=65536 KV=q8_0` | **7,011 MiB** | Tighter, still fits with draft |
-
-**Measured on GTX 1080 8 GB (`sm_61`, 130 W cap, i7-6700K 4C/4T, 31 GiB DDR4-2666, Arch Linux, CUDA 12.8):**
-- Code decode: **67.95 tok/s**
-- Tool calling: **60.6–63.5 tok/s** (3/3 passed, 0 loops)
-- French prose decode: **48.65 tok/s**
-- Prefill: **529.5 tok/s** @ 4K, **470.1 tok/s** @ 16K
-- Flags: default `serve.sh` anti-loop `--dry-*` settings (`--dry-allowed-length 20 --dry-penalty-last-n 2048`).
-- *Clock note:* tested with `+100 MHz` core / `+984 MT/s` mem offset (`5,005 MHz` VRAM under compute load, bypassing Pascal's default P2 `4,513 MHz` cap). Stock P2 clocks will be slightly slower.
 
 ## The ideas
 
@@ -215,6 +188,64 @@ Compared to `f16` on 10k predicted tokens. A lower KL divergence means closer to
 
 So 8 bits cost about as much accuracy as a different batch size does. Generation is 3 to 7% slower than with `f16`.
 
+## Community results
+
+Measured by other people on their own cards, and listed here as they reported it. The prompts are not always the same as in
+[Results](#results), so compare the speeds only roughly. To add yours, open an issue or a pull request with the same details.
+
+### GTX 1080, 8 GB, by KGoldenboy
+
+Reported by [@KGoldenboy](https://github.com/KGoldenboy) on 2026-12-28 in
+[issue 1](https://github.com/sameer-manek/neutrino2-pascal-cuda/issues/1) and
+[pull request 2](https://github.com/sameer-manek/neutrino2-pascal-cuda/pull/2).
+
+**Environment**
+
+| | |
+|---|---|
+| GPU | NVIDIA GeForce GTX 1080 Founders Edition, 8 GB, Pascal (`sm_61`) |
+| Power | capped at 130 W, some tests at 150 W |
+| Overclock | core +100 MHz, memory +984 MT/s: 5005 MHz under CUDA instead of the 4513 MHz of P2 |
+| CPU, RAM | Intel Core i7-6700K, 31 GiB |
+| System | ArcoLinux (based on Arch), driver 580.196.11 |
+
+**Versions**
+
+| | |
+|---|---|
+| This project | `69e68a6` |
+| llama.cpp | `1579b025` |
+| CUDA | 12.8.61 |
+| GCC | 14.4.0 (Conda) |
+
+**Settings:** `-np 1`, `KV=q8_0`, `DRAFT=3`, `P_MIN=0.3`, `DRY=0.5`, `--reasoning-budget 128`.
+
+**GPU memory at its peak**
+
+| Context | Drafting | GPU memory |
+|---|---|---|
+| 16k | off | 5,313 MiB |
+| 32k | off | 5,697 MiB |
+| 32k | on | 6,257 MiB |
+| 64k | on | 7,023 MiB, with a prompt of 60k tokens |
+
+**Speed** in tokens per second, with a context of 32k and drafting:
+
+| Power cap | Clocks | Code | 4k prompt: reading / generating | 16k prompt: reading / generating |
+|---|---|---|---|---|
+| 130 W | normal | 65.4 | 511 / 41.2 | 457 / 35.0 |
+| 130 W | overclocked | 68.0 | 530 / 43.4 | 470 / 37.3 |
+| 150 W | overclocked | 69.9 | 550 / 44.4 | 488 / 38.3 |
+
+**Findings**
+
+- **Long prompts:** `tests/long_context.py 60000` recalled 6 of 6 with a context of 64k, at 130 W and overclocked. It read
+  335 and generated 34.6 tokens per second. The shorter recall tests at 4k and 16k passed in all three setups.
+- **Tool calls:** 3 of 3 correct at 60.6 to 63.5 tokens per second. French prose ran at 48.7. Neither got stuck in a loop.
+  Both at 130 W, overclocked.
+- **Stability:** no CUDA errors. In the 60k test the card reached at most 79 °C.
+- **Building with Conda:** it needed a separate `nvml.h` and the path to Conda's `libgomp`.
+
 ## Tests
 
 | Test | What it checks | Last result |
@@ -254,7 +285,8 @@ To change something, edit `cuda/` and `patches/`, not `build/llama.cpp`: `setup.
 Claude Opus 5.6 and Claude Sonnet 5.6, working in Claude Code, did the heavy lifting: the CUDA kernels, the optimization, the
 crash fix, the tests and this text. DeepSeek V4.1 Flash, working in opencode, contributed the attention kernel of idea 8. A
 human set the goals, made the decisions and ran it on their own card. The kernels are checked against a CPU reference, but
-only on one machine (one other card is reported to work), so treat it as an experiment and not as production software.
+only on one machine (others [report](#community-results) results from theirs), so treat it as an experiment and not as
+production software.
 
 ## Origin and safety
 
