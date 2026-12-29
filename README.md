@@ -68,6 +68,23 @@ Everything here was developed and measured on one machine:
 
 The cap is set with `sudo nvidia-smi -pl 150`. Raising it back to 250 W did not make generation faster.
 
+### Tested on 8 GB Pascal (GTX 1080, `sm_61`)
+
+This also fits 100% on an **8 GB GTX 1080** by lowering `CTX` from the 128k default (while keeping `KV=q8_0` and the draft head enabled):
+
+| Setting | Peak VRAM (with draft) | Notes |
+|---|---:|---|
+| `CTX=32768 KV=q8_0` | **6,257 MiB** | Comfortable 8 GB headroom |
+| `CTX=65536 KV=q8_0` | **7,011 MiB** | Tighter, still fits with draft |
+
+**Measured on GTX 1080 8 GB (`sm_61`, 130 W cap, i7-6700K 4C/4T, 31 GiB DDR4-2666, Arch Linux, CUDA 12.8):**
+- Code decode: **67.95 tok/s**
+- Tool calling: **60.6–63.5 tok/s** (3/3 passed, 0 loops)
+- French prose decode: **48.65 tok/s**
+- Prefill: **529.5 tok/s** @ 4K, **470.1 tok/s** @ 16K
+- Flags: default `serve.sh` anti-loop `--dry-*` settings (`--dry-allowed-length 20 --dry-penalty-last-n 2048`).
+- *Clock note:* tested with `+100 MHz` core / `+984 MT/s` mem offset (`5,005 MHz` VRAM under compute load, bypassing Pascal's default P2 `4,513 MHz` cap). Stock P2 clocks will be slightly slower.
+
 ## The ideas
 
 Generation speed went from 40.6 to 46 tokens per second and reading from 325 to 715, compared to the first working version
